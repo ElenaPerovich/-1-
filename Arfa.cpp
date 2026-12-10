@@ -1,1369 +1,491 @@
+#include <EEPROM.h>
 #include <Wire.h>
-
-#include <U8x8lib.h>
-
-#include <SPI.h>
-
-#include <SD.h>
-
-
-// =====================================================
-
-// OLED
-
-// =====================================================
-
-U8X8_SSD1306_128X64_NONAME_HW_I2C oled(
-
-  U8X8_PIN_NONE
-
-);
-
-// =====================================================
-
-// CD74HC4067
-
-// =====================================================
-
-const byte MUX_S0 = 2;
-
-const byte MUX_S1 = 3;
-
-const byte MUX_S2 = 4;
-
-const byte MUX_S3 = 5;
-
-const byte MUX_COM = A0;
-
-const byte sensorChannels[7] = {
-
-  9, 10, 11, 12, 13, 14, 15
-
-};
-
-// =====================================================
-
-// 74HC595
-
-// =====================================================
-
-const byte DATA_PIN  = 6;
-
-const byte CLOCK_PIN = 7;
-
-const byte LATCH_PIN = 8;
-
-// =====================================================
-
-// BUZZER
-
-// =====================================================
-
-const byte BUZZER_PIN = 9;
-
-// =====================================================
-
-// microSD
-
-// =====================================================
-
-const byte SD_CS = 10;
-
-// =====================================================
-
-// BUTTONS
-
-// =====================================================
-
-// A1 теперь используется как аналоговый вход
-
-// сразу для LEARN и SELECT.
-
-const byte BUTTONS_A1 = A1;
-
-const byte BTN_REC  = A2;
-
-const byte BTN_PLAY = A3;
-
-// =====================================================
-
-// NOTES
-
-// =====================================================
-
-const uint16_t noteFrequencies[7] = {
-
-  262,
-
-  294,
-
-  330,
-
-  349,
-
-  392,
-
-  440,
-
-  494
-
-};
-
-// =====================================================
-
-// SENSORS
-
-// =====================================================
-
-const int SENSOR_THRESHOLD = 500;
-
-bool blocked[7] = {
-
-  false,
-
-  false,
-
-  false,
-
-  false,
-
-  false,
-
-  false,
-
-  false
-
-};
-
-// =====================================================
-
-// MODES
-
-// =====================================================
-
-enum Mode : byte {
-
-  NORMAL,
-
-  LEARNING,
-
-  RECORDING,
-
-  PLAYBACK
-
-};
-
-Mode currentMode = NORMAL;
-
-// =====================================================
-
-// LEARNING SONG
-
-// =====================================================
-
-const byte learningSong[] = {
-
-  0, 0, 4, 4, 5, 5, 4,
-
-  3, 3, 2, 2, 1, 1, 0
-
-};
-
-const byte learningLength =
-
-  sizeof(learningSong) / sizeof(learningSong[0]);
-
+#include <LiquidCrystal_I2C.h>
+
+// Arduino Uno: датчики через CD74HC4067, светодиоды через 74HC595.
+const byte S0 = 2, S1 = 3, S2 = 4, S3 = 5;
+const byte SENSOR = A0;
+const byte BTN_MODE = 6, BTN_REC = 7, BTN_LOAD = 11;
+const byte LED_DATA = 8, LED_CLOCK = 9, LED_LATCH = 10;
+const byte BUZZER = 13;
+
+// ✅ Ноты по порядку слева направо (До, Ре, Ми, Фа, Соль, Ля, Си)
+const byte channels[7] = {6, 5, 1, 0, 2, 3, 4};
+const unsigned int notes[7] = {262, 294, 330, 349, 392, 440, 494};
+const char* noteNames[7] = {"Do", "Re", "Mi", "Fa", "Sol", "La", "Si"};
+
+int baseline[7];
+// ✅ Индивидуальные пороги против шумов
+const int threshold[7] = {40, 30, 25, 25, 20, 20, 15};
+bool active[7] = {false, false, false, false, false, false, false};
+
+const byte MODE_FREE = 0, MODE_LEARN = 1;
+byte mode = MODE_FREE;
+bool recording = false, playing = false;
 byte learningIndex = 0;
+bool learningWaitRelease = false;
+int sounding = -1;
 
-// =====================================================
+const byte MAX_EVENTS = 80;
+int8_t eventNote[MAX_EVENTS];
+uint16_t eventTick[MAX_EVENTS];
+byte eventCount = 0;
+uint16_t totalTicks = 0;
+unsigned long recordStart = 0, playStart = 0;
+byte playIndex = 0;
+int lastRecorded = -2;
+bool hasRecording = false;
 
-// RECORDING
+// Для коротких/длинных нажатий
+unsigned long btn1PressTime = 0;
+unsigned long btn2PressTime = 0;
+bool btn1Pressed = false;
+bool btn2Pressed = false;
 
-// =====================================================
+// 🎵 МЕЛОДИЯ "В лесу родилась ёлочка"
+// 0=До, 1=Ре, 2=Ми, 3=Фа, 4=Соль, 5=Ля, 6=Си
+const byte melody[] = {
+  2, 2, 2, 
+  2, 2, 2, 
+  2, 4, 0, 1, 2, 
+  3, 3, 3, 3, 
+  3, 2, 2, 2, 2, 
+  1, 1, 2, 1, 4
+};
+const byte melodyLength = 25;
 
-File recordFile;
+// ДИСПЛЕЙ
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+byte lastShownMode = 255;
+int lastShownNote = -2;
+byte lastShownLearn = 255;
 
-unsigned long lastRecordTime = 0;
-
-unsigned int recordedNotes = 0;
-
-// =====================================================
-
-// MELODY FILES
-
-// =====================================================
-
-// Ограничим проект 20 сохранёнными мелодиями.
-
-const byte MAX_MELODIES = 20;
-
-byte melodyCount = 0;
-
-byte selectedMelody = 1;
-
-// =====================================================
-
-// BUTTON STATES
-
-// =====================================================
-
-bool prevRec = HIGH;
-
-bool prevPlay = HIGH;
-
-byte previousA1Button = 0;
-
-// =====================================================
-
-// FILE NAME
-
-// =====================================================
-
-void makeMelodyName(
-
-  byte number,
-
-  char *name
-
-) {
-
-  // Получаем:
-
-  // M001.TXT
-
-  // M002.TXT
-
-  // ...
-
-  sprintf(
-
-    name,
-
-    "M%03d.TXT",
-
-    number
-
-  );
-
+void setLEDs(byte mask) {
+  digitalWrite(LED_LATCH, LOW);
+  shiftOut(LED_DATA, LED_CLOCK, MSBFIRST, mask);
+  digitalWrite(LED_LATCH, HIGH);
 }
 
-// =====================================================
+void allLEDsOff() { setLEDs(255); }
 
-// OLED
-
-// =====================================================
-
-void clearOLED() {
-
-  oled.clearDisplay();
-
-  oled.setCursor(0, 0);
-
-  oled.print(F("LASER HARP"));
-
+// ✅ Диод загорается над струной, которую нужно сыграть по мелодии
+void showLearningLED() {
+  byte targetString = melody[learningIndex];
+  byte mask = 255;
+  // targetString=0 (До, левая) → Q7 (левый диод), targetString=6 (Си, правая) → Q1 (правый)
+  bitClear(mask, 7 - targetString);
+  setLEDs(mask);
 }
 
-void showNormalScreen() {
-
-  clearOLED();
-
-  oled.setCursor(0, 2);
-
-  oled.print(F("Mode: NORMAL"));
-
-  oled.setCursor(0, 4);
-
-  if (melodyCount == 0) {
-
-    oled.print(F("No melodies"));
-
+void blinkConfirm(byte times) {
+  for (byte i = 0; i < times; i++) {
+    setLEDs(0);
+    delay(80);
+    allLEDsOff();
+    delay(100);
   }
-
-  else {
-
-    oled.print(F("Selected: M"));
-
-    oled.print(selectedMelody);
-
-  }
-
+  if (mode == MODE_LEARN) showLearningLED();
 }
 
-void showRecordingScreen() {
-
-  clearOLED();
-
-  oled.setCursor(0, 2);
-
-  oled.print(F("RECORDING"));
-
-  oled.setCursor(0, 4);
-
-  oled.print(F("Melody: M"));
-
-  oled.print(melodyCount);
-
-  oled.setCursor(0, 6);
-
-  oled.print(F("Notes: "));
-
-  oled.print(recordedNotes);
-
-}
-
-void showLearningScreen() {
-
-  clearOLED();
-
-  oled.setCursor(0, 2);
-
-  oled.print(F("LEARNING"));
-
-  oled.setCursor(0, 4);
-
-  oled.print(F("Next: "));
-
-  oled.print(
-
-    learningSong[learningIndex]
-
-  );
-
-}
-
-void showPlaybackScreen() {
-
-  clearOLED();
-
-  oled.setCursor(0, 2);
-
-  oled.print(F("PLAYBACK"));
-
-  oled.setCursor(0, 4);
-
-  oled.print(F("Melody: M"));
-
-  oled.print(selectedMelody);
-
-}
-
-void showSDError() {
-
-  clearOLED();
-
-  oled.setCursor(0, 2);
-
-  oled.print(F("SD ERROR"));
-
-}
-
-// =====================================================
-
-// MULTIPLEXER
-
-// =====================================================
-
-void selectMuxChannel(byte channel) {
-
-  digitalWrite(
-
-    MUX_S0,
-
-    bitRead(channel, 0)
-
-  );
-
-  digitalWrite(
-
-    MUX_S1,
-
-    bitRead(channel, 1)
-
-  );
-
-  digitalWrite(
-
-    MUX_S2,
-
-    bitRead(channel, 2)
-
-  );
-
-  digitalWrite(
-
-    MUX_S3,
-
-    bitRead(channel, 3)
-
-  );
-
-}
-
-// =====================================================
-
-// 74HC595 / LEDs
-
-// =====================================================
-
-void writeLeds(byte value) {
-
-  digitalWrite(
-
-    LATCH_PIN,
-
-    LOW
-
-  );
-
-  shiftOut(
-
-    DATA_PIN,
-
-    CLOCK_PIN,
-
-    MSBFIRST,
-
-    value
-
-  );
-
-  digitalWrite(
-
-    LATCH_PIN,
-
-    HIGH
-
-  );
-
-}
-
-void allLedsOff() {
-
-  writeLeds(0);
-
-}
-
-void showLearningLed(byte note) {
-
-  byte value = 0;
-
-  bitSet(value, note);
-
-  writeLeds(value);
-
-}
-
-// =====================================================
-
-// SOUND
-
-// =====================================================
-
-void playNote(byte note) {
-
-  if (note >= 7) {
-
-    return;
-
-  }
-
-  tone(
-
-    BUZZER_PIN,
-
-    noteFrequencies[note],
-
-    250
-
-  );
-
-}
-
-// =====================================================
-
-// COUNT MELODIES ON SD
-
-// =====================================================
-
-void findMelodies() {
-
-  melodyCount = 0;
-
-  char name[13];
-
-  for (
-
-    byte i = 1;
-
-    i <= MAX_MELODIES;
-
-    i++
-
-  ) {
-
-    makeMelodyName(
-
-      i,
-
-      name
-
-    );
-
-    if (SD.exists(name)) {
-
-      melodyCount = i;
-
+// ==========================================
+// ОБНОВЛЕНИЕ ДИСПЛЕЯ
+// ==========================================
+void updateDisplay() {
+  byte currentMode;
+  if (playing) currentMode = 3;
+  else if (recording) currentMode = 2;
+  else if (mode == MODE_LEARN) currentMode = 1;
+  else currentMode = 0;
+
+  if (currentMode != lastShownMode) {
+    lastShownMode = currentMode;
+    lcd.setCursor(0, 0);
+    switch (currentMode) {
+      case 0: lcd.print("MODE: FREE PLAY "); break;
+      case 1: lcd.print("MODE: LEARNING  "); break;
+      case 2: lcd.print("MODE: RECORDING "); break;
+      case 3: lcd.print("MODE: PLAYBACK  "); break;
     }
+  }
 
-    else {
-
-      break;
-
+  if (currentMode == 1) {
+    byte targetString = melody[learningIndex];
+    if (targetString != lastShownLearn) {
+      lastShownLearn = targetString;
+      lcd.setCursor(0, 1);
+      lcd.print("Play: ");
+      lcd.print(noteNames[targetString]);
+      lcd.print("          ");
     }
-
+  } else if (currentMode == 2) {
+    if (sounding != lastShownNote) {
+      lastShownNote = sounding;
+      lcd.setCursor(0, 1);
+      if (sounding >= 0) {
+        lcd.print("Rec: ");
+        lcd.print(noteNames[sounding]);
+        lcd.print("          ");
+      } else {
+        lcd.print("Recording...    ");
+      }
+    }
+  } else if (currentMode == 3) {
+    if (sounding != lastShownNote) {
+      lastShownNote = sounding;
+      lcd.setCursor(0, 1);
+      if (sounding >= 0) {
+        lcd.print("Play: ");
+        lcd.print(noteNames[sounding]);
+        lcd.print("          ");
+      } else {
+        lcd.print("Playing...      ");
+      }
+    }
+  } else {
+    if (sounding != lastShownNote) {
+      lastShownNote = sounding;
+      lcd.setCursor(0, 1);
+      if (sounding >= 0) {
+        lcd.print("Note: ");
+        lcd.print(noteNames[sounding]);
+        lcd.print("          ");
+      } else {
+        lcd.print("Ready           ");
+      }
+    }
   }
-
-  if (melodyCount > 0) {
-
-    selectedMelody = 1;
-
-  }
-
 }
 
-// =====================================================
+int readSensor(byte i) {
+  byte ch = channels[i];
+  digitalWrite(S0, bitRead(ch, 0));
+  digitalWrite(S1, bitRead(ch, 1));
+  digitalWrite(S2, bitRead(ch, 2));
+  digitalWrite(S3, bitRead(ch, 3));
+  delayMicroseconds(400);
+  analogRead(SENSOR);
+  return analogRead(SENSOR);
+}
 
-// ANALOG BUTTONS A1
-
-// =====================================================
-
-// Возвращает:
-
-//
-
-// 0 = ничего
-
-// 1 = LEARN
-
-// 2 = SELECT
-
-byte readA1Button() {
-
-  int value =
-
-    analogRead(BUTTONS_A1);
-
-  // Значения могут немного отличаться.
-
-// Поэтому используем диапазоны.
-
-  if (value < 200) {
-
-    return 1;
-
+void calibrate() {
+  Serial.println(F("CALIBRATION: do not block lasers"));
+  delay(1800);
+  for (byte i = 0; i < 7; i++) {
+    long sum = 0;
+    for (byte j = 0; j < 15; j++) sum += readSensor(i);
+    baseline[i] = sum / 15;
+    Serial.print(F("J")); Serial.print(i + 1);
+    Serial.print(F(" base=")); Serial.println(baseline[i]);
   }
+}
 
-  if (value < 700) {
-
-    return 2;
-
+int scanStrings() {
+  int first = -1;
+  for (byte i = 0; i < 7; i++) {
+    int value = readSensor(i);
+    active[i] = (value > baseline[i] + threshold[i]);
+    if (active[i] && first == -1) first = i;
   }
-
-  return 0;
-
+  return first;
 }
 
-// =====================================================
-
-// NORMAL
-
-// =====================================================
-
-void startNormal() {
-
-  currentMode = NORMAL;
-
-  allLedsOff();
-
-  showNormalScreen();
-
+void playNote(int index) {
+  if (index == sounding) return;
+  sounding = index;
+  if (index < 0) noTone(BUZZER);
+  else tone(BUZZER, notes[index]);
 }
 
-// =====================================================
-
-// LEARNING
-
-// =====================================================
-
-void startLearning() {
-
-  currentMode = LEARNING;
-
-  learningIndex = 0;
-
-  showLearningLed(
-
-    learningSong[learningIndex]
-
-  );
-
-  showLearningScreen();
-
+uint16_t elapsedTicks(unsigned long start) {
+  unsigned long t = (millis() - start) / 20UL;
+  if (t > 65535UL) t = 65535UL;
+  return (uint16_t)t;
 }
 
-void handleLearningNote(
+void appendEvent(int note, uint16_t tick) {
+  if (eventCount >= MAX_EVENTS) return;
+  eventNote[eventCount] = note;
+  eventTick[eventCount] = tick;
+  eventCount++;
+}
 
-  byte note
+void stopRecording() {
+  if (!recording) return;
+  totalTicks = elapsedTicks(recordStart);
+  recording = false;
+  hasRecording = eventCount > 0;
+  Serial.print(F("RECORD STOP; events=")); Serial.println(eventCount);
+  blinkConfirm(2);
+}
 
-) {
+void stopPlayback() {
+  if (!playing) return;
+  playing = false;
+  playNote(-1);
+  Serial.println(F("PLAY STOP"));
+  if (mode == MODE_LEARN) showLearningLED();
+  else allLEDsOff();
+}
 
-  byte expected =
+void startRecording() {
+  stopPlayback();
+  mode = MODE_FREE;
+  allLEDsOff();
+  eventCount = 0;
+  totalTicks = 0;
+  hasRecording = false;
+  lastRecorded = -2;
+  recording = true;
+  recordStart = millis();
+  Serial.println(F("RECORD START"));
+  blinkConfirm(1);
+}
 
-    learningSong[learningIndex];
-
-  if (note != expected) {
-
+void startPlayback() {
+  if (recording) stopRecording();
+  if (!hasRecording || eventCount == 0) {
+    Serial.println(F("NO RECORDING"));
+    blinkConfirm(3);
+    lcd.setCursor(0, 1);
+    lcd.print("NO RECORDING      ");
     return;
+  }
+  mode = MODE_FREE;
+  allLEDsOff();
+  playNote(-1);
+  playing = true;
+  playIndex = 0;
+  playStart = millis();
+  Serial.println(F("PLAY START"));
+}
 
+void updatePlayback() {
+  uint16_t nowTick = elapsedTicks(playStart);
+  while (playIndex < eventCount && nowTick >= eventTick[playIndex]) {
+    playNote(eventNote[playIndex]);
+    playIndex++;
+  }
+  if (nowTick >= totalTicks) stopPlayback();
+}
+
+void saveRecording() {
+  if (recording) stopRecording();
+  if (!hasRecording || eventCount == 0) {
+    Serial.println(F("SAVE: NOTHING TO SAVE"));
+    blinkConfirm(3);
+    lcd.setCursor(0, 1);
+    lcd.print("NOTHING TO SAVE   ");
+    return;
+  }
+  EEPROM.update(0, 0);
+  EEPROM.update(2, eventCount);
+  EEPROM.put(3, totalTicks);
+  int address = 5;
+  for (byte i = 0; i < eventCount; i++) {
+    EEPROM.update(address++, (byte)(eventNote[i] + 1));
+    EEPROM.put(address, eventTick[i]);
+    address += 2;
+  }
+  EEPROM.update(1, 0x52);
+  EEPROM.update(0, 0x4C);
+  Serial.println(F("SAVED TO EEPROM"));
+  blinkConfirm(2);
+  lcd.setCursor(0, 1);
+  lcd.print("SAVED!            ");
+}
+
+void loadRecording() {
+  if (EEPROM.read(0) != 0x4C || EEPROM.read(1) != 0x52) return;
+  byte count = EEPROM.read(2);
+  if (count == 0 || count > MAX_EVENTS) return;
+  uint16_t duration;
+  EEPROM.get(3, duration);
+  int address = 5;
+  uint16_t previousTick = 0;
+  for (byte i = 0; i < count; i++) {
+    byte n = EEPROM.read(address++);
+    uint16_t t;
+    EEPROM.get(address, t);
+    address += 2;
+    if (n > 7 || t < previousTick || t > duration) return;
+    eventNote[i] = (int8_t)n - 1;
+    eventTick[i] = t;
+    previousTick = t;
+  }
+  eventCount = count;
+  totalTicks = duration;
+  hasRecording = true;
+  Serial.println(F("SAVED MELODY LOADED"));
+}
+
+// ✅ ОБРАБОТКА КНОПОК: D6, D7, D11
+void checkButtons() {
+  // Кнопка 1 (D6) - коричневая
+  byte reading1 = digitalRead(BTN_MODE);
+  if (reading1 == LOW && !btn1Pressed) {
+    btn1PressTime = millis();
+    btn1Pressed = true;
+  } else if (reading1 == HIGH && btn1Pressed) {
+    unsigned long pressDuration = millis() - btn1PressTime;
+    btn1Pressed = false;
+
+    if (pressDuration < 1000) {
+      // Короткое — MODE (FREE PLAY / LEARNING)
+      Serial.println(F("BTN1 SHORT: MODE"));
+      if (recording) stopRecording();
+      stopPlayback();
+      mode = (mode == MODE_FREE) ? MODE_LEARN : MODE_FREE;
+      learningIndex = 0;
+      learningWaitRelease = false;
+      playNote(-1);
+      if (mode == MODE_LEARN) {
+        showLearningLED();
+        Serial.println(F("MODE: LEARNING (Yolochka)"));
+      } else {
+        allLEDsOff();
+        Serial.println(F("MODE: FREE PLAY"));
+      }
+    } else {
+      // Длинное — SAVE
+      Serial.println(F("BTN1 LONG: SAVE"));
+      saveRecording();
+    }
   }
 
-  playNote(note);
+  // Кнопка 2 (D7) - красная
+  byte reading2 = digitalRead(BTN_REC);
+  if (reading2 == LOW && !btn2Pressed) {
+    btn2PressTime = millis();
+    btn2Pressed = true;
+  } else if (reading2 == HIGH && btn2Pressed) {
+    unsigned long pressDuration = millis() - btn2PressTime;
+    btn2Pressed = false;
+
+    if (pressDuration < 1000) {
+      // Короткое — REC
+      Serial.println(F("BTN2 SHORT: REC"));
+      if (recording) stopRecording();
+      else startRecording();
+    } else {
+      // Длинное — PLAY
+      Serial.println(F("BTN2 LONG: PLAY"));
+      if (playing) stopPlayback();
+      else startPlayback();
+    }
+  }
+
+  // Кнопка 3 (D11) - белая, LOAD
+  if (digitalRead(BTN_LOAD) == LOW) {
+    delay(50); // антидребезг
+    if (digitalRead(BTN_LOAD) == LOW) {
+      Serial.println(F("BTN3: LOAD"));
+      loadRecording();
+      if (hasRecording) {
+        Serial.println(F("MELODY LOADED FROM EEPROM"));
+        lcd.setCursor(0, 1);
+        lcd.print("LOADED!           ");
+        blinkConfirm(2);
+      } else {
+        Serial.println(F("NOTHING IN EEPROM"));
+        lcd.setCursor(0, 1);
+        lcd.print("NOTHING SAVED     ");
+        blinkConfirm(3);
+      }
+      while (digitalRead(BTN_LOAD) == LOW) delay(10); // ждём отпускания
+    }
+  }
+}
+
+// ✅ РЕЖИМ ОБУЧЕНИЯ ПО МЕЛОДИИ "ЁЛОЧКА"
+void updateLearning() {
+  byte targetString = melody[learningIndex];
+
+  if (learningWaitRelease) {
+    bool any = false;
+    for (byte i = 0; i < 7; i++) if (active[i]) any = true;
+    if (!any) learningWaitRelease = false;
+    return;
+  }
+
+  if (!active[targetString]) return;
+
+  tone(BUZZER, notes[targetString], 200);
+  Serial.print(F("LEARN OK: Step ")); Serial.print(learningIndex);
+  Serial.print(F(" Note: ")); Serial.println(noteNames[targetString]);
 
   learningIndex++;
 
-  if (
-
-    learningIndex >=
-
-    learningLength
-
-  ) {
-
-    startNormal();
-
-    return;
-
+  if (learningIndex >= melodyLength) {
+    learningIndex = 0;
+    blinkConfirm(3);
+    lcd.setCursor(0, 1);
+    lcd.print("DONE! Restart...");
+    delay(1000);
   }
 
-  showLearningLed(
-
-    learningSong[learningIndex]
-
-  );
-
-  showLearningScreen();
-
+  showLearningLED();
+  learningWaitRelease = true;
 }
-
-// =====================================================
-
-// SELECT NEXT MELODY
-
-// =====================================================
-
-void selectNextMelody() {
-
-  if (melodyCount == 0) {
-
-    return;
-
-  }
-
-  selectedMelody++;
-
-  if (
-
-    selectedMelody >
-
-    melodyCount
-
-  ) {
-
-    selectedMelody = 1;
-
-  }
-
-  showNormalScreen();
-
-}
-
-// =====================================================
-
-// START RECORDING
-
-// =====================================================
-
-void startRecording() {
-
-  if (
-
-    melodyCount >=
-
-    MAX_MELODIES
-
-  ) {
-
-    return;
-
-  }
-
-  // Следующая запись получает
-
-  // следующий номер.
-
-  melodyCount++;
-
-  selectedMelody =
-
-    melodyCount;
-
-  char name[13];
-
-  makeMelodyName(
-
-    melodyCount,
-
-    name
-
-  );
-
-  // На всякий случай удаляем файл,
-
-  // если он уже существовал.
-
-  if (SD.exists(name)) {
-
-    SD.remove(name);
-
-  }
-
-  recordFile =
-
-    SD.open(
-
-      name,
-
-      FILE_WRITE
-
-    );
-
-  if (!recordFile) {
-
-    melodyCount--;
-
-    showSDError();
-
-    return;
-
-  }
-
-  recordedNotes = 0;
-
-  lastRecordTime =
-
-    millis();
-
-  currentMode =
-
-    RECORDING;
-
-  allLedsOff();
-
-  showRecordingScreen();
-
-}
-
-// =====================================================
-
-// STOP RECORDING
-
-// =====================================================
-
-void stopRecording() {
-
-  if (recordFile) {
-
-    recordFile.close();
-
-  }
-
-  currentMode =
-
-    NORMAL;
-
-  selectedMelody =
-
-    melodyCount;
-
-  showNormalScreen();
-
-}
-
-// =====================================================
-
-// SAVE NOTE TO SD
-
-// =====================================================
-
-void saveNote(byte note) {
-
-  if (!recordFile) {
-
-    return;
-
-  }
-
-  unsigned long now =
-
-    millis();
-
-  unsigned long delta =
-
-    now - lastRecordTime;
-
-  // Формат файла:
-
-  //
-
-  // note,delay
-
-  //
-
-  // например:
-
-  // 0,300
-
-  recordFile.print(note);
-
-  recordFile.print(',');
-
-  recordFile.println(delta);
-
-  // Сразу физически отправляем
-
-  // данные на SD.
-
-  recordFile.flush();
-
-  lastRecordTime =
-
-    now;
-
-  recordedNotes++;
-
-  showRecordingScreen();
-
-}
-
-// =====================================================
-
-// PLAY MELODY FROM SD
-
-// =====================================================
-
-void playSelectedMelody() {
-
-  if (melodyCount == 0) {
-
-    return;
-
-  }
-
-  char name[13];
-
-  makeMelodyName(
-
-    selectedMelody,
-
-    name
-
-  );
-
-  File file =
-
-    SD.open(name);
-
-  if (!file) {
-
-    showSDError();
-
-    delay(700);
-
-    showNormalScreen();
-
-    return;
-
-  }
-
-  currentMode =
-
-    PLAYBACK;
-
-  allLedsOff();
-
-  showPlaybackScreen();
-
-  while (file.available()) {
-
-    int note =
-
-      file.parseInt();
-
-    // Пропускаем запятую.
-
-    if (file.peek() == ',') {
-
-      file.read();
-
-    }
-
-    unsigned long pause =
-
-      file.parseInt();
-
-    // Пропускаем перевод строки.
-
-    while (
-
-      file.available() &&
-
-      (
-
-        file.peek() == '\n' ||
-
-        file.peek() == '\r'
-
-      )
-
-    ) {
-
-      file.read();
-
-    }
-
-    delay(pause);
-
-    if (
-
-      note >= 0 &&
-
-      note < 7
-
-    ) {
-
-      playNote(
-
-        (byte)note
-
-      );
-
-    }
-
-  }
-
-  file.close();
-
-  // Даём последней ноте прозвучать.
-
-  delay(300);
-
-  startNormal();
-
-}
-
-// =====================================================
-
-// STRING PRESSED
-
-// =====================================================
-
-void stringPressed(
-
-  byte note
-
-) {
-
-  switch (
-
-    currentMode
-
-  ) {
-
-    case NORMAL:
-
-      playNote(note);
-
-      break;
-
-    case LEARNING:
-
-      handleLearningNote(
-
-        note
-
-      );
-
-      break;
-
-    case RECORDING:
-
-      playNote(note);
-
-      saveNote(note);
-
-      break;
-
-    case PLAYBACK:
-
-      break;
-
-  }
-
-}
-
-// =====================================================
-
-// SENSOR SCANNING
-
-// =====================================================
-
-void scanSensors() {
-
-  for (
-
-    byte i = 0;
-
-    i < 7;
-
-    i++
-
-  ) {
-
-    selectMuxChannel(
-
-      sensorChannels[i]
-
-    );
-
-    delay(3);
-
-    int value =
-
-      analogRead(
-
-        MUX_COM
-
-      );
-
-    bool active =
-
-      value >
-
-      SENSOR_THRESHOLD;
-
-    if (
-
-      active &&
-
-      !blocked[i]
-
-    ) {
-
-      blocked[i] = true;
-
-      stringPressed(i);
-
-    }
-
-    if (
-
-      !active &&
-
-      blocked[i]
-
-    ) {
-
-      blocked[i] = false;
-
-    }
-
-  }
-
-}
-
-// =====================================================
-
-// CHECK BUTTONS
-
-// =====================================================
-
-void checkButtons() {
-
-  // -------------------------
-
-  // LEARN + SELECT on A1
-
-  // -------------------------
-
-  byte a1Button =
-
-    readA1Button();
-
-  if (
-
-    previousA1Button == 0 &&
-
-    a1Button != 0
-
-  ) {
-
-    if (
-
-      a1Button == 1
-
-    ) {
-
-      // LEARN
-
-      if (
-
-        currentMode ==
-
-        LEARNING
-
-      ) {
-
-        startNormal();
-
-      }
-
-      else if (
-
-        currentMode ==
-
-        NORMAL
-
-      ) {
-
-        startLearning();
-
-      }
-
-    }
-
-    if (
-
-      a1Button == 2 &&
-
-      currentMode ==
-
-      NORMAL
-
-    ) {
-
-      selectNextMelody();
-
-    }
-
-  }
-
-  previousA1Button =
-
-    a1Button;
-
-  // -------------------------
-
-  // REC
-
-  // -------------------------
-
-  bool rec =
-
-    digitalRead(
-
-      BTN_REC
-
-    );
-
-  if (
-
-    prevRec == HIGH &&
-
-    rec == LOW
-
-  ) {
-
-    if (
-
-      currentMode ==
-
-      RECORDING
-
-    ) {
-
-      stopRecording();
-
-    }
-
-    else if (
-
-      currentMode ==
-
-      NORMAL
-
-    ) {
-
-      startRecording();
-
-    }
-
-  }
-
-  prevRec = rec;
-
-  // -------------------------
-
-  // PLAY
-
-  // -------------------------
-
-  bool play =
-
-    digitalRead(
-
-      BTN_PLAY
-
-    );
-
-  if (
-
-    prevPlay == HIGH &&
-
-    play == LOW &&
-
-    currentMode ==
-
-    NORMAL
-
-  ) {
-
-    playSelectedMelody();
-
-  }
-
-  prevPlay = play;
-
-  delay(20);
-
-}
-
-// =====================================================
-
-// SETUP
-
-// =====================================================
 
 void setup() {
-
   Serial.begin(9600);
 
-  pinMode(MUX_S0, OUTPUT);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Laser Harp v1.0 ");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing... ");
+  delay(1000);
 
-  pinMode(MUX_S1, OUTPUT);
+  pinMode(LED_DATA, OUTPUT);
+  pinMode(LED_CLOCK, OUTPUT);
+  pinMode(LED_LATCH, OUTPUT);
+  allLEDsOff();
+  pinMode(BUZZER, OUTPUT);
+  noTone(BUZZER);
+  pinMode(S0, OUTPUT); pinMode(S1, OUTPUT);
+  pinMode(S2, OUTPUT); pinMode(S3, OUTPUT);
+  pinMode(BTN_MODE, INPUT_PULLUP);
+  pinMode(BTN_REC, INPUT_PULLUP);
+  pinMode(BTN_LOAD, INPUT_PULLUP);
 
-  pinMode(MUX_S2, OUTPUT);
+  calibrate();
+  loadRecording();
 
-  pinMode(MUX_S3, OUTPUT);
+  Serial.println(F("READY: FREE PLAY"));
+  Serial.println(F("BTN1(D6): short=MODE, long=SAVE"));
+  Serial.println(F("BTN2(D7): short=REC, long=PLAY"));
+  Serial.println(F("BTN3(D11): LOAD from EEPROM"));
 
-  pinMode(DATA_PIN, OUTPUT);
-
-  pinMode(CLOCK_PIN, OUTPUT);
-
-  pinMode(LATCH_PIN, OUTPUT);
-
-  pinMode(
-
-    BUZZER_PIN,
-
-    OUTPUT
-
-  );
-
-  // A1 НЕ ставим INPUT_PULLUP.
-
-  // Там теперь наша резисторная схема.
-
-  pinMode(
-
-    BTN_REC,
-
-    INPUT_PULLUP
-
-  );
-
-  pinMode(
-
-    BTN_PLAY,
-
-    INPUT_PULLUP
-
-  );
-
-  allLedsOff();
-
-  // OLED
-
-  oled.begin();
-
-  oled.setFont(
-
-    u8x8_font_chroma48medium8_r
-
-  );
-
-  // SD
-
-  if (!SD.begin(SD_CS)) {
-
-    showSDError();
-
-    Serial.println(
-
-      F("SD ERROR")
-
-    );
-
-    while (true) {
-
-    }
-
-  }
-
-  // Ищем уже сохранённые мелодии.
-
-  findMelodies();
-
-  showNormalScreen();
-
-  Serial.println(
-
-    F("LASER HARP READY")
-
-  );
-
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("MODE: FREE PLAY ");
+  lcd.setCursor(0, 1);
+  lcd.print("Ready           ");
 }
 
-// =====================================================
-
-// LOOP
-
-// =====================================================
-
 void loop() {
-
   checkButtons();
-
-  if (currentMode != PLAYBACK) {
-    scanSensors();
+  if (playing) {
+    updatePlayback();
+    updateDisplay();
+    return;
   }
+  int currentNote = scanStrings();
+  if (mode == MODE_LEARN && !recording) {
+    updateLearning();
+    updateDisplay();
+    return;
+  }
+  playNote(currentNote);
+  if (recording && currentNote != lastRecorded) {
+    appendEvent(currentNote, elapsedTicks(recordStart));
+    lastRecorded = currentNote;
+    if (eventCount == MAX_EVENTS) {
+      Serial.println(F("RECORD BUFFER FULL"));
+      stopRecording();
+    }
+  }
+  updateDisplay();
 }
